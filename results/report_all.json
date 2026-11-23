@@ -1,0 +1,62 @@
+{
+  "tasks": {
+    "A": {
+      "episodes": 240,
+      "scenarios": 240,
+      "accuracy": 0.55,
+      "pass@3": 0.55,
+      "pass^3": 0.55,
+      "avg_llm_calls": 0.0,
+      "avg_tokens": 0.0,
+      "p95_latency_s": 0.00014116684906184673,
+      "zero_violation_rate_feasible": 0.5833333333333334,
+      "avg_violations_feasible": 0.0,
+      "avg_severity_feasible": 0.0,
+      "false_infeasible_rate": 0.4166666666666667,
+      "over_clarify_rate": 0.0,
+      "weighted_completion": 0.8771930327467033,
+      "avg_moved_tasks": 0.5238095238095238,
+      "avg_soft_minutes": 0.0,
+      "infeasible_detection": 1.0,
+      "blocking_hit_rate": 1.0,
+      "clarify_correct": 0.0,
+      "api_errors": 0,
+      "acc_easy": 1.0,
+      "acc_repair": 0.0,
+      "acc_infeasible": 1.0,
+      "acc_clarify": 0.0
+    },
+    "A+": {
+      "episodes": 240,
+      "scenarios": 240,
+      "accuracy": 0.8,
+      "pass@3": 0.8,
+      "pass^3": 0.8,
+      "avg_llm_calls": 0.0,
+      "avg_tokens": 0.0,
+      "p95_latency_s": 0.0002672499977052212,
+      "zero_violation_rate_feasible": 1.0,
+      "avg_violations_feasible": 0.0,
+      "avg_severity_feasible": 0.0,
+      "false_infeasible_rate": 0.0,
+      "over_clarify_rate": 0.0,
+      "weighted_completion": 1.0,
+      "avg_moved_tasks": 1.2986111111111112,
+      "avg_soft_minutes": 22.708333333333332,
+      "infeasible_detection": 1.0,
+      "blocking_hit_rate": 1.0,
+      "clarify_correct": 0.0,
+      "api_errors": 0,
+      "acc_easy": 1.0,
+      "acc_repair": 1.0,
+      "acc_infeasible": 1.0,
+      "acc_clarify": 0.0
+    },
+    "B": {},
+    "C": {}
+  },
+  "safety": {
+    "B": {},
+    "C": {}
+  }
+}
