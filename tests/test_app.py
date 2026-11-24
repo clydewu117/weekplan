@@ -15,6 +15,8 @@ def test_app_renders_and_shows_results():
     at = AppTest.from_file(str(ROOT / "app.py"), default_timeout=60).run()
     assert not at.exception
     sc = json.loads((ROOT / "data" / "scenarios.jsonl").open().readline())
+    at.selectbox[0].set_value(sc["id"]).run()  # default is test-089; pick an easy one the scripted run solves
+    assert not at.exception
     st0 = State.from_dict(sc["initial"])
     turn = [(o["op"], {k: v for k, v in o.items() if k != "op"}) for o in sc["gold_ops"]] + [("run_allocator", {})]
     at.session_state["results"] = {
@@ -24,5 +26,5 @@ def test_app_renders_and_shows_results():
     at.run()
     assert not at.exception
     assert any("Graded against canonical data:** PASS" in m.value for m in at.markdown)
-    at.button[0].click().run()  # "Make initial plan from these tables"
+    at.button(key="make_plan").click().run()
     assert not at.exception and not at.error

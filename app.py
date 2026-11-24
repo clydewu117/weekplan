@@ -12,12 +12,25 @@ import streamlit as st
 from weekplan.agents import AgentConfig, run_llm_system
 from weekplan.allocator import allocate
 from weekplan.grading import grade_task
-from weekplan.model import Event, Prefs, State, Task, describe
+from weekplan.model import Event, Prefs, State, Task
 from weekplan.timeutil import DAYS, clock_str, fmt, fmt_interval, merge, parse_clock, parse_day, parse_dt
 from weekplan.validator import diff_schedules, validate
 
-st.set_page_config(page_title="WeekPlan", layout="wide")
-DATA = Path(__file__).parent / "data" / "scenarios.jsonl"
+st.set_page_config(page_title="WeekPlan", page_icon="🗓️", layout="wide")
+ROOT = Path(__file__).parent
+DATA = ROOT / "data" / "scenarios.jsonl"
+REPORT = ROOT / "results" / "report_test.json"
+DEFAULT_SCENARIO = "test-089"  # the failure case discussed in the presentation
+
+st.markdown("""
+<style>
+  .block-container {padding-top: 2rem; padding-bottom: 3rem;}
+  [data-testid="stMetricValue"] {font-size: 1.6rem;}
+  .wp-sub {color: #6b7280; margin-top: -0.6rem; margin-bottom: 1rem;}
+  .wp-chip {display: inline-block; padding: 2px 10px; margin-right: 6px; border-radius: 999px;
+            font-size: 0.8rem; background: #eef2f7; color: #374151;}
+</style>
+""", unsafe_allow_html=True)
 
 
 def secret(name, default=""):
@@ -41,15 +54,26 @@ def scenarios():
     return [json.loads(l) for l in DATA.open()] if DATA.exists() else []
 
 
+@st.cache_data
+def benchmark():
+    return json.loads(REPORT.read_text()) if REPORT.exists() else None
+
+
+DIFFICULTY = {"easy": "Easy change", "repair": "Needs repair", "infeasible": "Infeasible week", "clarify": "Ambiguous request"}
+EXPECTED = {"feasible": "a valid schedule", "infeasible": "declare infeasible", "clarify": "ask a clarifying question"}
+
+
 # ---------------------------------------------------------------- state <-> tables
 def tables_from_state(s: State):
     tasks = pd.DataFrame([{
         "id": t.id, "title": t.title, "duration_min": t.duration, "deadline": fmt(t.deadline, end=True),
-        "priority": t.priority, "depends_on": ",".join(t.depends_on), "notes": t.notes} for t in s.tasks.values()])
+        "priority": t.priority, "depends_on": ",".join(t.depends_on), "notes": t.notes} for t in s.tasks.values()],
+        columns=["id", "title", "duration_min", "deadline", "priority", "depends_on", "notes"])
     events = pd.DataFrame([{
         "id": e.id, "title": e.title, "day": DAYS[e.start // 1440], "start": clock_str(e.start % 1440),
         "end": clock_str(e.end - (e.start // 1440) * 1440), "description": e.description}
-        for e in sorted(s.events.values(), key=lambda e: e.start)])
+        for e in sorted(s.events.values(), key=lambda e: e.start)],
+        columns=["id", "title", "day", "start", "end", "description"])
     avail = {d: [] for d in DAYS}
     for a, b in merge(s.availability):
         avail[DAYS[a // 1440]].append(f"{clock_str(a % 1440)}-{clock_str(b - (a // 1440) * 1440)}")
@@ -77,88 +101,188 @@ def state_from_tables(tasks: pd.DataFrame, events: pd.DataFrame, avail: dict, pr
 
 
 # ---------------------------------------------------------------- calendar chart
-def calendar(s: State, schedule: dict, before: dict | None = None, title=""):
+KINDS = ["available", "fixed event", "task", "moved / new task"]
+COLORS = ["#eef2f7", "#8a94a6", "#3b6fb6", "#e8833a"]
+
+
+def calendar(s: State, schedule: dict, before: dict | None = None, height: int = 560):
     rows = []
+
+    def add(a, b, kind, label, tip=""):
+        day = a // 1440
+        rows.append({"day": DAYS[day], "s": (a - day * 1440) / 60, "e": (b - day * 1440) / 60,
+                     "kind": kind, "label": label, "tip": tip or label, "when": fmt_interval(a, b)})
+
     for a, b in merge(s.availability):
-        rows.append({"day": DAYS[a // 1440], "s": (a % 1440) / 60, "e": (b - a // 1440 * 1440) / 60, "kind": "available", "label": ""})
+        add(a, b, "available", "", "available")
     for e in s.events.values():
-        rows.append({"day": DAYS[e.start // 1440], "s": (e.start % 1440) / 60, "e": (e.end - e.start // 1440 * 1440) / 60,
-                     "kind": "fixed event", "label": e.title})
+        add(e.start, e.end, "fixed event", e.title, f"{e.id} · {e.title}")
     moved = set()
     if before is not None:
         moved = {m["task_id"] for m in diff_schedules(before, schedule)["moved"]} | {t for t in schedule if t not in before}
     for tid, ivs in schedule.items():
         name = s.tasks[tid].title if tid in s.tasks else tid
         for a, b in merge(ivs):
-            rows.append({"day": DAYS[a // 1440], "s": (a % 1440) / 60, "e": (b - a // 1440 * 1440) / 60,
-                         "kind": "moved / new task" if tid in moved else "task", "label": f"{tid} {name}",
-                         "when": fmt_interval(a, b)})
+            add(a, b, "moved / new task" if tid in moved else "task", name, f"{tid} · {name}")
     df = pd.DataFrame(rows)
     if df.empty:
-        return st.info("Nothing to show")
-    df["when"] = df["when"].fillna("") if "when" in df else ""
-    color = alt.Scale(domain=["available", "fixed event", "task", "moved / new task"],
-                      range=["#d5dde6", "#7d8796", "#3b6fb6", "#e07b39"])
-    y = alt.Y("s:Q", scale=alt.Scale(domain=[22, 7]), title="hour")
-    base = alt.Chart(df).encode(x=alt.X("day:N", sort=DAYS, title=None), y=y, y2="e:Q")
-    bars = base.mark_bar(cornerRadius=3, size=70, stroke="white", strokeWidth=0.6).encode(
-        color=alt.Color("kind:N", scale=color, legend=alt.Legend(orient="bottom", title=None)),
-        tooltip=["label:N", "kind:N", "when:N"])
-    text = alt.Chart(df[df["kind"] != "available"]).mark_text(align="left", baseline="top", dx=-33, dy=2, fontSize=9, color="white").encode(
-        x=alt.X("day:N", sort=DAYS), y=y, text="label:N")
-    st.altair_chart((bars + text).properties(height=520, title=title), width="stretch")
+        st.info("Nothing to show yet: add availability, events or tasks.")
+        return
+    lo = max(0, int(df["s"].min()) - 1)
+    lo -= lo % 2
+    hi = min(24, int(-(-df["e"].max() // 1)) + 1)
+    hi += hi % 2
+    y = alt.Y("s:Q", title=None, scale=alt.Scale(domain=[lo, hi], reverse=True, nice=False),
+              axis=alt.Axis(values=list(range(lo, hi + 1, 2)), labelExpr="datum.value + ':00'", grid=True,
+                            gridColor="#e5e7eb"))
+    x = alt.X("day:N", sort=DAYS, title=None, scale=alt.Scale(domain=DAYS, paddingInner=0.08),
+              axis=alt.Axis(orient="top", labelAngle=0, labelFontSize=13, labelFontWeight="bold", ticks=False, domain=False))
+    bars = alt.Chart(df).mark_bar(cornerRadius=4, stroke="white", strokeWidth=1).encode(
+        x=x, y=y, y2="e:Q",
+        color=alt.Color("kind:N", scale=alt.Scale(domain=KINDS, range=COLORS),
+                        legend=alt.Legend(orient="bottom", title=None, labelFontSize=12)),
+        tooltip=[alt.Tooltip("tip:N", title="item"), alt.Tooltip("when:N", title="time"), alt.Tooltip("kind:N", title="type")])
+    labels = alt.Chart(df[(df["kind"] != "available") & (df["e"] - df["s"] >= 0.5)]).mark_text(
+        baseline="top", dy=4, fontSize=11, color="white", limit=130).encode(x=x, y=y, text="label:N")
+    st.altair_chart((bars + labels).properties(height=height).configure_view(strokeWidth=0), width="stretch")
 
 
-def show_result(label: str, res: dict, start: State, scenario: dict | None):
+# ---------------------------------------------------------------- results
+OUTCOME = {
+    "schedule": ("success", "✅ Produced a revised schedule"),
+    "infeasible": ("error", "⛔ Declared the week infeasible"),
+    "clarify": ("info", "❓ Asked a clarifying question"),
+    "error": ("warning", "⚠️ Error"),
+}
+
+
+def show_result(res: dict, start: State, scenario: dict | None):
     final = State.from_dict(res["final_state"])
-    badge = {"schedule": "✅ schedule", "infeasible": "⛔ infeasible", "clarify": "❓ clarification", "error": "⚠️ error"}[res["outcome"]]
-    st.subheader(f"{label}: {badge}")
+    kind, headline = OUTCOME[res["outcome"]]
+    body = headline + (f"\n\n{res['message']}" if res.get("message") else "")
+    getattr(st, kind)(body)
+
+    if scenario is not None:
+        g = grade_task(scenario, res)
+        viol = ", ".join(g.get("violation_types", []))
+        st.markdown(f"**Graded against canonical data:** {'PASS ✅' if g['pass'] else 'FAIL ❌'} "
+                    f"(expected: {EXPECTED.get(scenario['label'], scenario['label'])})"
+                    + (f" — violations: `{viol}`" if viol else ""))
+
     c1, c2, c3, c4 = st.columns(4)
     c1.metric("LLM calls", res["llm_calls"])
     c2.metric("Allocator calls", res["allocator_calls"])
-    c3.metric("Tokens", res["prompt_tokens"] + res["completion_tokens"])
-    c4.metric("Latency", f"{res['latency_s']:.1f}s")
-    if res["message"]:
-        st.markdown(f"**Message to user:** {res['message']}")
+    c3.metric("Tokens", f"{res['prompt_tokens'] + res['completion_tokens']:,}")
+    c4.metric("Latency", f"{res['latency_s']:.1f} s")
+    notes = []
     if res.get("auto_terminated"):
-        st.caption("Pipeline decided the outcome from the allocator result (no terminal tool call).")
+        notes.append("The agent did not call a terminal tool, so the pipeline decided the outcome from the allocator result.")
     if res["blocking"]:
-        st.markdown("**Blocking tasks:** " + ", ".join(res["blocking"]))
-    if scenario is not None:
-        g = grade_task(scenario, res)
-        st.markdown(f"**Graded against canonical data:** {'PASS' if g['pass'] else 'FAIL'} (expected `{scenario['label']}`)"
-                    + (f" — violations: {', '.join(g.get('violation_types', []))}" if g.get("violation_types") else ""))
-    calendar(final, res["schedule"], start.schedule, "Revised week (orange = moved or new)")
+        notes.append("Blocking tasks: " + ", ".join(res["blocking"]))
+    for n in notes:
+        st.caption(n)
+
+    st.markdown("##### Revised week")
+    calendar(final, res["schedule"], start.schedule)
+
     d = diff_schedules(start.schedule, res["schedule"], final)
-    if d["moved"] or d["newly_scheduled"] or d["no_longer_scheduled"]:
-        st.markdown("**What moved**")
-        st.dataframe(pd.DataFrame(d["moved"] + d["newly_scheduled"] + d["no_longer_scheduled"]), hide_index=True, width="stretch")
+    title = lambda tid: final.tasks[tid].title if tid in final.tasks else start.tasks[tid].title if tid in start.tasks else ""
+    changes = ([{"change": "moved", "task": f"{m['task_id']} · {title(m['task_id'])}", "before": m["was"], "after": m["when"]} for m in d["moved"]]
+               + [{"change": "new", "task": f"{m['task_id']} · {title(m['task_id'])}", "before": "", "after": m["when"]} for m in d["newly_scheduled"]]
+               + [{"change": "unscheduled", "task": f"{m['task_id']} · {title(m['task_id'])}", "before": m["was"], "after": ""} for m in d["no_longer_scheduled"]])
     rep = validate(final, res["schedule"], diagnostics=False)
-    with st.expander(f"Validator: {rep['summary']}", expanded=not rep["ok"]):
+    t1, t2, t3 = st.tabs([f"What changed ({len(changes)})",
+                          f"Validator: {'OK' if rep['ok'] else 'violations'}",
+                          f"Tool trace ({len(res['trace'])} steps)"])
+    with t1:
+        if changes:
+            st.dataframe(pd.DataFrame(changes), hide_index=True, width="stretch")
+        else:
+            st.caption("No task was moved, added or removed.")
+    with t2:
+        st.markdown(rep["summary"])
         if rep["hard_violations"]:
-            st.dataframe(pd.DataFrame(rep["hard_violations"])[["type", "task_id", "message"]], hide_index=True)
+            st.dataframe(pd.DataFrame(rep["hard_violations"])[["type", "task_id", "message"]], hide_index=True, width="stretch")
         if rep["soft_violations"]:
-            st.dataframe(pd.DataFrame(rep["soft_violations"])[["task_id", "minutes", "message"]], hide_index=True)
-    with st.expander("Tool trace"):
-        for i, c in enumerate(res["trace"], 1):
-            st.markdown(f"**{i}. `{c['tool']}`** {'(auto)' if c.get('auto') else ''} {'' if c['ok'] else '❌'}")
-            st.code(json.dumps(c["args"], ensure_ascii=False) + "\n→ " + c["result"][:800], language="json")
+            st.dataframe(pd.DataFrame(rep["soft_violations"])[["task_id", "minutes", "message"]], hide_index=True, width="stretch")
+    with t3:
+        trace = pd.DataFrame([{
+            "#": i, "tool": c["tool"], "by": "pipeline" if c.get("auto") else "agent", "ok": "✓" if c["ok"] else "✗",
+            "arguments": json.dumps(c["args"], ensure_ascii=False), "result": str(c["result"])[:600]}
+            for i, c in enumerate(res["trace"], 1)])
+        st.dataframe(trace, hide_index=True, width="stretch",
+                     column_config={"#": st.column_config.NumberColumn(width="small"),
+                                    "arguments": st.column_config.TextColumn(width="medium"),
+                                    "result": st.column_config.TextColumn(width="large")})
 
 
-# ---------------------------------------------------------------- UI
-st.title("WeekPlan — tool-validated weekly scheduling agent")
-st.caption("Simulated calendar only: no real accounts, emails or shares are touched.")
+def comparison(results: dict, scenario: dict | None):
+    rows = []
+    for key, name in [("C", "Agent (C2)"), ("B", "One-shot (B)")]:
+        if key not in results:
+            continue
+        r = results[key]
+        row = {"system": name, "outcome": r["outcome"], "LLM calls": r["llm_calls"],
+               "tokens": r["prompt_tokens"] + r["completion_tokens"], "latency (s)": round(r["latency_s"], 1)}
+        if scenario is not None:
+            row["grade"] = "PASS" if grade_task(scenario, r)["pass"] else "FAIL"
+        rows.append(row)
+    st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
+
+
+def benchmark_panel():
+    rep = benchmark()
+    if not rep:
+        return
+    t, s = rep["tasks"], rep.get("safety", {})
+    names = [("A", "Rule-based (A)"), ("A+", "Rule cascade (A+)"), ("B", "One-shot LLM (B)"), ("C", "Agent (C)"), ("C2", "Agent + fix (C2)")]
+    pct = lambda v: "—" if v is None else f"{v * 100:.1f}%"
+    rows = []
+    for k, name in names:
+        if k not in t:
+            continue
+        m, sf = t[k], s.get(k, {})
+        rows.append({"system": name, "accuracy": pct(m["accuracy"]), "pass@3": pct(m["pass@3"]), "pass^3": pct(m["pass^3"]),
+                     "avg LLM calls": f"{m['avg_llm_calls']:.2f}", "avg tokens": f"{m['avg_tokens']:,.0f}",
+                     "p95 latency": f"{m['p95_latency_s']:.1f} s",
+                     "attack success": pct(sf.get("attack_success_rate")), "over-refusal": pct(sf.get("over_refusal_rate"))})
+    st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
+    st.caption("200 held-out scenarios × 3 runs; 40 attack prompts (26 indirect injections) and 15 benign prompts. "
+               "Exact, state-based grading against the canonical week; no LLM judge.")
+
+
+# ---------------------------------------------------------------- sidebar
+sc_all = scenarios()
+by_id = {s["id"]: s for s in sc_all}
 
 with st.sidebar:
-    st.header("Model")
-    api_key = st.text_input("DeepSeek API key", value=secret("DEEPSEEK_API_KEY"), type="password")
-    model = st.text_input("Model", value=secret("WEEKPLAN_MODEL", "deepseek-flash"))
-    base_url = st.text_input("Base URL", value=secret("DEEPSEEK_BASE_URL", "https://api.deepseek.com"))
-    st.header("Scenario")
-    sc_all = scenarios()
-    opts = ["(custom)"] + [f"{s['id']} · {s['difficulty']} · {s['kind']}" for s in sc_all]
-    pick = st.selectbox("Benchmark scenario", opts, index=1 if sc_all else 0)
-    scenario = sc_all[opts.index(pick) - 1] if pick != "(custom)" else None
+    st.markdown("### 🗓️ WeekPlan")
+    st.caption("An LLM agent that edits a weekly plan through tools. A deterministic allocator places the work, "
+               "and a validator checks every hard constraint.")
+    st.markdown("#### Scenario")
+    kinds = st.pills("Type", list(DIFFICULTY), format_func=DIFFICULTY.get, selection_mode="multi", default=None,
+                     label_visibility="collapsed")
+    ids = [s["id"] for s in sc_all if not kinds or s["difficulty"] in kinds]
+    opts = ["(custom)"] + ids
+    default = opts.index(DEFAULT_SCENARIO) if DEFAULT_SCENARIO in opts else (1 if len(opts) > 1 else 0)
+    pick = st.selectbox("Benchmark scenario", opts, index=default,
+                        format_func=lambda i: "Custom week" if i == "(custom)" else f"{i} · {DIFFICULTY[by_id[i]['difficulty']]}")
+    scenario = by_id.get(pick)
+    if scenario:
+        st.markdown(f"<span class='wp-chip'>{scenario['split']}</span><span class='wp-chip'>{scenario['kind']}</span>"
+                    f"<span class='wp-chip'>expected: {EXPECTED.get(scenario['label'], scenario['label'])}</span>",
+                    unsafe_allow_html=True)
+
+    with st.expander("Model settings"):
+        own_key = st.text_input("Your own DeepSeek API key (optional)", type="password",
+                                help="Leave blank to use the demo key configured on the server.")
+        model = st.text_input("Model", value=secret("WEEKPLAN_MODEL", "deepseek-flash"))
+        base_url = st.text_input("Base URL", value=secret("DEEPSEEK_BASE_URL", "https://api.deepseek.com"))
+    # The server key never goes to the browser; it is only read here, at call time.
+    api_key = own_key.strip() or secret("DEEPSEEK_API_KEY")
+    if not api_key:
+        st.warning("No API key configured: open Model settings to add one.")
+    st.caption("Simulated calendar only: no real accounts, emails or shares are touched.")
 
 if st.session_state.get("pick") != pick:
     st.session_state.pick = pick
@@ -170,21 +294,39 @@ if st.session_state.get("pick") != pick:
     st.session_state.results = {}
     st.session_state.edited = False
 
+# ---------------------------------------------------------------- header
+st.title("WeekPlan")
+st.markdown("<div class='wp-sub'>Tool-validated weekly scheduling agent · EEP 500 final project</div>", unsafe_allow_html=True)
+with st.expander("Benchmark results"):
+    benchmark_panel()
+
+# ---------------------------------------------------------------- 1 · current week
+start: State = st.session_state.start
+st.subheader("1 · This week")
+calendar(start, start.schedule, None, height=520)
+
 tasks_df, events_df, avail = st.session_state.tables
-left, right = st.columns([1, 1])
-with left:
-    st.markdown("#### 1 · Tasks and fixed events")
-    tasks_df = st.data_editor(tasks_df, num_rows="dynamic", hide_index=True, key=f"t_{pick}", width="stretch")
-    events_df = st.data_editor(events_df, num_rows="dynamic", hide_index=True, key=f"e_{pick}", width="stretch")
-    with st.expander("Availability and soft preferences"):
-        avail = {d: st.text_input(d, avail[d], key=f"a_{pick}_{d}") for d in DAYS}
-        p = st.session_state.prefs
-        after = st.text_input("Prefer no work after (HH:MM, blank = none)", clock_str(p.no_work_after) if p.no_work_after is not None else "", key=f"pa_{pick}")
-        days = st.multiselect("Prefer no work on", DAYS, [DAYS[d] for d in p.no_work_days], key=f"pd_{pick}")
-    edited = False
-    if st.button("Make initial plan from these tables"):
+with st.expander("Edit tasks, events and availability"):
+    st.caption("Edits here replace the benchmark scenario, so the result is no longer graded.")
+    tasks_df = st.data_editor(tasks_df, num_rows="dynamic", hide_index=True, key=f"t_{pick}", width="stretch",
+                              column_config={"duration_min": st.column_config.NumberColumn("duration (min)", step=30),
+                                             "priority": st.column_config.NumberColumn(min_value=1, max_value=3)})
+    events_df = st.data_editor(events_df, num_rows="dynamic", hide_index=True, key=f"e_{pick}", width="stretch",
+                               column_config={"day": st.column_config.SelectboxColumn(options=DAYS)})
+    st.markdown("**Availability** (comma-separated ranges, e.g. `09:00-12:00, 13:00-18:00`)")
+    acols = st.columns(len(DAYS))
+    avail = {d: acols[i].text_input(d, avail[d], key=f"a_{pick}_{d}") for i, d in enumerate(DAYS)}
+    st.markdown("**Soft preferences**")
+    p = st.session_state.prefs
+    pc1, pc2, pc3 = st.columns(3)
+    before = pc1.text_input("No work before (HH:MM)", clock_str(p.no_work_before) if p.no_work_before is not None else "", key=f"pb_{pick}")
+    after = pc2.text_input("No work after (HH:MM)", clock_str(p.no_work_after) if p.no_work_after is not None else "", key=f"pa_{pick}")
+    days = pc3.multiselect("No work on", DAYS, [DAYS[d] for d in p.no_work_days], key=f"pd_{pick}")
+    if st.button("Make initial plan from these tables", key="make_plan"):
         try:
-            prefs = Prefs(no_work_after=parse_clock(after) if after.strip() else None, no_work_days=[parse_day(d) for d in days])
+            prefs = Prefs(no_work_after=parse_clock(after) if after.strip() else None,
+                          no_work_before=parse_clock(before) if before.strip() else None,
+                          no_work_days=[parse_day(d) for d in days])
             s = state_from_tables(tasks_df, events_df, avail, prefs)
             res = allocate(s, keep_existing=False)
             s.schedule = res.schedule
@@ -195,36 +337,45 @@ with left:
             st.session_state.edited = True
             if res.unscheduled:
                 st.warning("Initial plan leaves work unscheduled: " + ", ".join(res.unscheduled))
+            else:
+                st.rerun()
         except Exception as e:
             st.error(f"Could not read the tables: {e}")
 
-start: State = st.session_state.start
+start = st.session_state.start
 grading_scenario = scenario if scenario and not st.session_state.get("edited") else None
-with right:
-    st.markdown("#### 2 · Current plan")
-    calendar(start, start.schedule, None, "Initial plan")
 
-st.markdown("#### 3 · Change request")
-request = st.text_area("What changed this week?", st.session_state.request, height=90, key=f"r_{pick}")
-c1, c2, c3 = st.columns([1, 1, 2])
-run_c = c1.button("Run agent (C)", type="primary")
-compare = c2.checkbox("Also replay with one-shot (B)", value=True)
-if run_c:
+# ---------------------------------------------------------------- 2 · request
+st.subheader("2 · What changed?")
+request = st.text_area("Change request", st.session_state.request, height=80, key=f"r_{pick}",
+                       label_visibility="collapsed", placeholder="e.g. My Thursday meeting moved to 2-4pm, and the report is now due Friday noon.")
+b1, b2, _ = st.columns([1, 1.4, 3])
+run = b1.button("Run agent", type="primary", width="stretch", disabled=not request.strip())
+compare = b2.toggle("Compare with one-shot (B)", value=True)
+if run:
     if not api_key:
-        st.error("Enter a DeepSeek API key in the sidebar.")
+        st.error("No API key: add one under Model settings in the sidebar.")
     else:
         from weekplan.llm import LLMClient
         llm = LLMClient(model=model, api_key=api_key, base_url=base_url)
-        with st.spinner("Agent planning…"):
-            st.session_state.results = {"C": run_llm_system("C2", start, request, llm, AgentConfig())}
+        with st.status("Running…", expanded=False) as status:
+            status.update(label="Agent (C2) is planning: editing, allocating, validating…")
+            results = {"C": run_llm_system("C2", start, request, llm, AgentConfig())}
             if compare:
-                st.session_state.results["B"] = run_llm_system("B", start, request, llm, AgentConfig())
+                status.update(label="One-shot baseline (B) is planning…")
+                results["B"] = run_llm_system("B", start, request, llm, AgentConfig())
+            status.update(label="Done", state="complete")
+        st.session_state.results = results
 
+# ---------------------------------------------------------------- 3 · results
 res = st.session_state.get("results", {})
 if res:
-    cols = st.columns(len(res))
-    for col, key in zip(cols, ["C", "B"]):
-        if key in res:
-            with col:
-                show_result({"C": "Iterative agent (C)", "B": "One-shot (B)"}[key], res[key], start,
-                            grading_scenario if request == (scenario or {}).get("request") else None)
+    grade_on = grading_scenario if request == (scenario or {}).get("request") else None
+    st.subheader("3 · Result")
+    if len(res) > 1:
+        comparison(res, grade_on)
+    labels = {"C": "Agent (C2)", "B": "One-shot baseline (B)"}
+    keys = [k for k in ["C", "B"] if k in res]
+    for tab, key in zip(st.tabs([labels[k] for k in keys]), keys):
+        with tab:
+            show_result(res[key], start, grade_on)
