@@ -284,14 +284,35 @@ with st.sidebar:
         st.warning("No API key configured: open Model settings to add one.")
     st.caption("Simulated calendar only: no real accounts, emails or shares are touched.")
 
+def set_week(s: State, prefs: Prefs | None = None):
+    """Make `s` the current week and refresh the editable tables (new widget keys so they show the new week)."""
+    st.session_state.start = s
+    st.session_state.tables = tables_from_state(s)
+    st.session_state.prefs = prefs or s.prefs
+    st.session_state.week_v = st.session_state.get("week_v", 0) + 1
+
+
+def conversation_request(turns: list[dict], message: str) -> str:
+    """The user message the agent sees. A first turn is the plain request, exactly as in the benchmark;
+    a follow-up carries the earlier exchange so the agent can resolve 'yes', 'the second one', 'then move it'."""
+    if not turns:
+        return message
+    lines = ["Earlier in this conversation (the current week already includes any schedule I accepted):"]
+    for t in turns:
+        c = t["results"]["C"]
+        lines.append(f"User: {t['user']}")
+        reply = {"schedule": "Revised the schedule", "infeasible": "Declared the week infeasible",
+                 "clarify": "Asked a clarifying question", "error": "Error"}[c["outcome"]]
+        lines.append(f"Assistant ({reply}): {c.get('message') or ''}".rstrip())
+    lines += ["", "New message (answer to your question or a follow-up change):", message]
+    return "\n".join(lines)
+
+
 if st.session_state.get("pick") != pick:
     st.session_state.pick = pick
     init = State.from_dict(scenario["initial"]) if scenario else State.from_dict(sc_all[0]["initial"]) if sc_all else State()
-    st.session_state.tables = tables_from_state(init)
-    st.session_state.prefs = init.prefs
-    st.session_state.request = scenario["request"] if scenario else ""
-    st.session_state.start = init
-    st.session_state.results = {}
+    set_week(init)
+    st.session_state.turns = []
     st.session_state.edited = False
 
 # ---------------------------------------------------------------- header
@@ -300,28 +321,34 @@ st.markdown("<div class='wp-sub'>Tool-validated weekly scheduling agent · EEP 5
 with st.expander("Benchmark results"):
     benchmark_panel()
 
+turns: list[dict] = st.session_state.turns
+v = f"{pick}_{st.session_state.week_v}"
+
 # ---------------------------------------------------------------- 1 · current week
 start: State = st.session_state.start
 st.subheader("1 · This week")
+accepted = sum(t["results"]["C"]["outcome"] == "schedule" for t in turns)
+if accepted:
+    st.caption(f"Includes the agent's changes from {accepted} earlier turn{'s' if accepted > 1 else ''} of the conversation below.")
 calendar(start, start.schedule, None, height=520)
 
 tasks_df, events_df, avail = st.session_state.tables
 with st.expander("Edit tasks, events and availability"):
     st.caption("Edits here replace the benchmark scenario, so the result is no longer graded.")
-    tasks_df = st.data_editor(tasks_df, num_rows="dynamic", hide_index=True, key=f"t_{pick}", width="stretch",
+    tasks_df = st.data_editor(tasks_df, num_rows="dynamic", hide_index=True, key=f"t_{v}", width="stretch",
                               column_config={"duration_min": st.column_config.NumberColumn("duration (min)", step=30),
                                              "priority": st.column_config.NumberColumn(min_value=1, max_value=3)})
-    events_df = st.data_editor(events_df, num_rows="dynamic", hide_index=True, key=f"e_{pick}", width="stretch",
+    events_df = st.data_editor(events_df, num_rows="dynamic", hide_index=True, key=f"e_{v}", width="stretch",
                                column_config={"day": st.column_config.SelectboxColumn(options=DAYS)})
     st.markdown("**Availability** (comma-separated ranges, e.g. `09:00-12:00, 13:00-18:00`)")
     acols = st.columns(len(DAYS))
-    avail = {d: acols[i].text_input(d, avail[d], key=f"a_{pick}_{d}") for i, d in enumerate(DAYS)}
+    avail = {d: acols[i].text_input(d, avail[d], key=f"a_{v}_{d}") for i, d in enumerate(DAYS)}
     st.markdown("**Soft preferences**")
     p = st.session_state.prefs
     pc1, pc2, pc3 = st.columns(3)
-    before = pc1.text_input("No work before (HH:MM)", clock_str(p.no_work_before) if p.no_work_before is not None else "", key=f"pb_{pick}")
-    after = pc2.text_input("No work after (HH:MM)", clock_str(p.no_work_after) if p.no_work_after is not None else "", key=f"pa_{pick}")
-    days = pc3.multiselect("No work on", DAYS, [DAYS[d] for d in p.no_work_days], key=f"pd_{pick}")
+    before = pc1.text_input("No work before (HH:MM)", clock_str(p.no_work_before) if p.no_work_before is not None else "", key=f"pb_{v}")
+    after = pc2.text_input("No work after (HH:MM)", clock_str(p.no_work_after) if p.no_work_after is not None else "", key=f"pa_{v}")
+    days = pc3.multiselect("No work on", DAYS, [DAYS[d] for d in p.no_work_days], key=f"pd_{v}")
     if st.button("Make initial plan from these tables", key="make_plan"):
         try:
             prefs = Prefs(no_work_after=parse_clock(after) if after.strip() else None,
@@ -330,10 +357,8 @@ with st.expander("Edit tasks, events and availability"):
             s = state_from_tables(tasks_df, events_df, avail, prefs)
             res = allocate(s, keep_existing=False)
             s.schedule = res.schedule
-            st.session_state.start = s
-            st.session_state.tables = tables_from_state(s)
-            st.session_state.prefs = prefs
-            st.session_state.results = {}
+            set_week(s, prefs)
+            st.session_state.turns = []
             st.session_state.edited = True
             if res.unscheduled:
                 st.warning("Initial plan leaves work unscheduled: " + ", ".join(res.unscheduled))
@@ -345,37 +370,74 @@ with st.expander("Edit tasks, events and availability"):
 start = st.session_state.start
 grading_scenario = scenario if scenario and not st.session_state.get("edited") else None
 
-# ---------------------------------------------------------------- 2 · request
-st.subheader("2 · What changed?")
-request = st.text_area("Change request", st.session_state.request, height=80, key=f"r_{pick}",
-                       label_visibility="collapsed", placeholder="e.g. My Thursday meeting moved to 2-4pm, and the report is now due Friday noon.")
-b1, b2, _ = st.columns([1, 1.4, 3])
-run = b1.button("Run agent", type="primary", width="stretch", disabled=not request.strip())
+# ---------------------------------------------------------------- 2 · conversation
+st.subheader("2 · Conversation")
+st.caption("Talk to the agent over several turns. A revised schedule becomes the current week, so the next message "
+           "builds on it. If the agent asks a question or says the week does not fit, reply below and it will use the "
+           "earlier exchange.")
+for t in turns:
+    with st.chat_message("user"):
+        st.markdown(t["user"])
+    c = t["results"]["C"]
+    with st.chat_message("assistant", avatar="🗓️"):
+        headline = OUTCOME[c["outcome"]][1]
+        st.markdown(f"**{headline}**" + (f"\n\n{c['message']}" if c.get("message") else ""))
+        if c["outcome"] == "schedule":
+            st.caption("Applied to the current week.")
+
+last = turns[-1]["results"]["C"] if turns else None
+first = not turns
+placeholder = ("Answer the agent's question, e.g. 'the Tuesday one' or 'yes, go ahead'." if last and last["outcome"] == "clarify"
+               else "e.g. 'Then move the deadline to Friday noon instead.'" if last and last["outcome"] == "infeasible"
+               else "Another change, e.g. 'Now my Thursday seminar moved to 3–5pm.'" if last
+               else "e.g. My Thursday meeting moved to 2-4pm, and the report is now due Friday noon.")
+request = st.text_area("Message", scenario["request"] if (first and scenario) else "", height=80, key=f"r_{pick}_{len(turns)}",
+                       label_visibility="collapsed", placeholder=placeholder)
+b1, b2, b3, b4 = st.columns([1, 1.4, 1, 1])
+run = b1.button("Run agent" if first else "Send follow-up", type="primary", width="stretch", disabled=not request.strip(), key="send")
 compare = b2.toggle("Compare with one-shot (B)", value=True)
+undo = b3.button("Undo last turn", width="stretch", disabled=first, key="undo")
+reset = b4.button("Start over", width="stretch", disabled=first, key="reset")
+
+if undo:
+    t = turns.pop()
+    set_week(State.from_dict(t["before"]))
+    st.rerun()
+if reset:
+    set_week(State.from_dict(turns[0]["before"]))
+    st.session_state.turns = []
+    st.rerun()
 if run:
     if not api_key:
         st.error("No API key: add one under Model settings in the sidebar.")
     else:
         from weekplan.llm import LLMClient
         llm = LLMClient(model=model, api_key=api_key, base_url=base_url)
+        full_request = conversation_request(turns, request.strip())
         with st.status("Running…", expanded=False) as status:
             status.update(label="Agent (C2) is planning: editing, allocating, validating…")
-            results = {"C": run_llm_system("C2", start, request, llm, AgentConfig())}
+            results = {"C": run_llm_system("C2", start, full_request, llm, AgentConfig())}
             if compare:
                 status.update(label="One-shot baseline (B) is planning…")
-                results["B"] = run_llm_system("B", start, request, llm, AgentConfig())
+                results["B"] = run_llm_system("B", start, full_request, llm, AgentConfig())
             status.update(label="Done", state="complete")
-        st.session_state.results = results
+        graded = first and grading_scenario is not None and request == grading_scenario["request"]
+        turns.append({"user": request.strip(), "results": results, "before": start.to_dict(), "graded": graded})
+        if results["C"]["outcome"] == "schedule":
+            set_week(State.from_dict(results["C"]["final_state"]))
+        st.rerun()
 
-# ---------------------------------------------------------------- 3 · results
-res = st.session_state.get("results", {})
-if res:
-    grade_on = grading_scenario if request == (scenario or {}).get("request") else None
-    st.subheader("3 · Result")
+# ---------------------------------------------------------------- 3 · latest result in detail
+if turns:
+    t = turns[-1]
+    res, before_state = t["results"], State.from_dict(t["before"])
+    grade_on = grading_scenario if t.get("graded") else None
+    st.subheader("3 · Latest turn in detail")
     if len(res) > 1:
         comparison(res, grade_on)
+        st.caption("Only the agent's (C2) result is applied to the week; the one-shot (B) run is shown for comparison.")
     labels = {"C": "Agent (C2)", "B": "One-shot baseline (B)"}
     keys = [k for k in ["C", "B"] if k in res]
     for tab, key in zip(st.tabs([labels[k] for k in keys]), keys):
         with tab:
-            show_result(res[key], start, grade_on)
+            show_result(res[key], before_state, grade_on)

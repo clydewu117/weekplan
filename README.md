@@ -2,6 +2,8 @@
 
 EE P 500 D final project (Baicheng Wu, Zhibin Mo).
 
+**Live demo:** https://weekplan-eep500.streamlit.app/ (Streamlit Community Cloud; if it has gone to sleep, click "Yes, get this app back up" and wait about 30 seconds).
+
 **Research question.** Using the same model and the same planning tools, do validator feedback and a limited number of revisions improve constraint adherence and recovery from changes, compared with a one-shot pipeline?
 
 ## Systems
@@ -11,8 +13,8 @@ EE P 500 D final project (Baicheng Wu, Zhibin Mo).
 | **A** rule-based | The earliest-deadline allocator run once with default options | gold structured edits (advantage: no language parsing) | 1 | 0 |
 | **A+** rule cascade | Extra reference: default, then split, then split + relaxed preferences + full replan | gold structured edits | ≤3 | 0 |
 | **B** one-shot LLM | One model call that emits the edits plus one allocator call. It never sees tool results. The pipeline marks the week infeasible if any work is left unscheduled. | natural language | 1 (last call counts) | 1 |
-| **C2** agent + fix | C plus one reminder when a turn ends without a terminal tool (see the failure analysis below) | natural language | ≤3 | ≤6 |
 | **C** iterative agent | The same model, prompt domain, tools and budget as B. It reads the allocator and validator feedback, then repairs, clarifies, or declares the week infeasible. | natural language | ≤3 | ≤6 |
+| **C2** agent + fix | C plus one reminder when a turn ends without a terminal tool (see the failure analysis below) | natural language | ≤3 | ≤6 |
 
 B and C share the same tool list, a token budget of 40k tokens per episode, and the same model: DeepSeek `deepseek-flash` through the OpenAI-compatible API.
 
@@ -140,18 +142,28 @@ The demo app uses C2.
 
 ## Demo app
 
+Hosted at https://weekplan-eep500.streamlit.app/. To run it locally:
+
 ```bash
+export DEEPSEEK_API_KEY=...
 .venv/bin/streamlit run app.py
 ```
 
-1. Pick a benchmark scenario, or edit the task, event and availability tables and press **Make initial plan**.
-2. Type a change and press **Run agent (C)**. The one-shot replay (B) runs alongside it by default.
+1. Pick a benchmark scenario in the sidebar, or edit the task, event and availability tables and press **Make initial plan**.
+2. Type a change and press **Run agent**. The agent is C2. The one-shot baseline (B) runs alongside it for comparison unless you switch it off.
+3. Keep talking to it. The page is a multi-turn conversation:
+   - When the agent produces a schedule, that schedule becomes the current week, so the next message builds on it ("Now my Thursday seminar moved to 3–5pm").
+   - When it asks a clarifying question, type the answer ("the Tuesday one") and press **Send follow-up**.
+   - When it says the week does not fit, follow up with a compromise ("Then move the deadline to Friday noon").
+   - **Undo last turn** restores the week from before the last message; **Start over** goes back to the scenario's first week.
 
-The app shows the revised week with moved and new tasks in orange, the diff, the validator report and the full tool trace. For unedited benchmark scenarios it also shows the PASS/FAIL grade against the canonical data.
+Follow-up messages carry the earlier exchange (user messages and the agent's replies), so the agent can resolve short answers. The first message is sent exactly as in the benchmark. Only the agent's result is applied to the week; B's run on the same message is shown for comparison.
+
+For each turn the app shows the revised week with moved and new tasks in orange, the diff, the validator report and the full tool trace. For the first turn of an unedited benchmark scenario it also shows the PASS/FAIL grade against the canonical data.
 
 **Hosting (Streamlit Community Cloud):**
 1. Push this folder to GitHub and create an app with `app.py` as the entry point.
-2. Add the secrets `DEEPSEEK_API_KEY` and `APP_PASSWORD`. The password is optional, but without it anyone with the link spends your API credits.
+2. Add the secret `DEEPSEEK_API_KEY`. The key is read on the server only and never sent to the browser. Optionally add `APP_PASSWORD` to put a password prompt in front of the app; the course demo runs without one.
 
 ## Limitations
 
