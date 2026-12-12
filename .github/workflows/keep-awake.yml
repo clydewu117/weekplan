@@ -1,0 +1,23 @@
+# Keeps the Streamlit demo from going to sleep while the project is being graded.
+# Delete this file (or disable the workflow in the Actions tab) when it is no longer needed.
+name: Keep demo awake
+
+on:
+  schedule:
+    - cron: "17 */4 * * *"  # every 4 hours
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  visit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install playwright && playwright install --with-deps chromium
+      - run: python .github/keep_awake.py
