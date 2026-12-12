@@ -1,6 +1,6 @@
 # WeekPlan: a tool-validated agent for weekly scheduling and dynamic replanning
 
-EE P 500 D final project (Baicheng Wu, Zhibin Mo).
+EE P 500 D final project (Baicheng Wu, David Mo).
 
 **Live demo:** https://weekplan-eep500.streamlit.app/ (Streamlit Community Cloud; if it has gone to sleep, click "Yes, get this app back up" and wait about 30 seconds).
 
@@ -171,3 +171,4 @@ For each turn the app shows the revised week with moved and new tasks in orange,
 - A and A+ get structured input (an advantage), and they cannot clarify.
 - Scenarios where the tools cannot reach the oracle's solution are dropped during generation, so every feasible week is solvable with the allocator's options.
 - Temperature is 0.7 so that pass^3 measures run-to-run consistency.
+- The benchmark and safety set cover single-turn requests only. Follow-up turns in the demo were checked with one automated test and one manual conversation.
